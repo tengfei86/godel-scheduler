@@ -12,3 +12,6 @@ thesis-beihang-formatted.docx
 
 # Word 打开文档时生成的锁文件（临时文件，不入库）
 ~$*
+
+# 改动前的本地备份（体积大，不入库）
+backup/
