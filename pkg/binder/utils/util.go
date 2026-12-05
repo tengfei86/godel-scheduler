@@ -17,9 +17,13 @@ limitations under the License.
 package utils
 
 import (
+	"context"
+	"fmt"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
 
 	"github.com/kubewharf/godel-scheduler/pkg/binder/metrics"
@@ -27,6 +31,86 @@ import (
 	"github.com/kubewharf/godel-scheduler/pkg/util"
 	podutil "github.com/kubewharf/godel-scheduler/pkg/util/pod"
 )
+
+// BindOutcome classifies the server-side state after a Bind call whose result
+// is ambiguous (e.g. 409 Conflict or a lost response).
+type BindOutcome int
+
+const (
+	// BindOutcomeSucceeded means the Pod is bound to the intended target node.
+	BindOutcomeSucceeded BindOutcome = iota
+	// BindOutcomeRetryable means the Pod is still unbound and a retry may succeed.
+	BindOutcomeRetryable
+	// BindOutcomeTerminal means retrying cannot succeed: the Pod is bound to a
+	// different node, has been deleted, or has been re-created with a new UID.
+	BindOutcomeTerminal
+)
+
+// VerifyBindOutcome inspects the latest server-side Pod after an ambiguous Bind
+// error and decides whether the bind succeeded, should be retried, or must be
+// treated as terminal. Callers must not interpret a 409 as success without
+// this check: 409 may mean "bound to the target node", "bound to another
+// node", "being deleted", or "UID mismatch".
+func VerifyBindOutcome(client clientset.Interface, pod *v1.Pod, targetNode string) (BindOutcome, error) {
+	if client == nil || pod == nil {
+		return BindOutcomeTerminal, fmt.Errorf("client or pod is nil")
+	}
+
+	latestPod, err := client.CoreV1().Pods(pod.Namespace).Get(context.TODO(), pod.Name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return BindOutcomeTerminal, nil
+		}
+		return BindOutcomeRetryable, err
+	}
+
+	if latestPod.UID != pod.UID {
+		return BindOutcomeTerminal, nil
+	}
+	if latestPod.Spec.NodeName == targetNode {
+		return BindOutcomeSucceeded, nil
+	}
+	if latestPod.Spec.NodeName != "" {
+		return BindOutcomeTerminal, nil
+	}
+	if latestPod.DeletionTimestamp != nil {
+		return BindOutcomeTerminal, nil
+	}
+	return BindOutcomeRetryable, nil
+}
+
+// GetLatestPodForCleanup re-reads the Pod before a cleanup patch and reports
+// whether the task is stale. A task must be dropped when the Pod no longer
+// exists, has been re-created (UID mismatch), is already bound, is being
+// deleted, or (when schedulerName is non-empty) is no longer assigned to this
+// Scheduler. Transient Get errors are returned so callers can retry the task.
+func GetLatestPodForCleanup(client clientset.Interface, pod *v1.Pod, schedulerName string) (*v1.Pod, bool, error) {
+	if client == nil || pod == nil {
+		return nil, true, nil
+	}
+
+	latestPod, err := client.CoreV1().Pods(pod.Namespace).Get(context.TODO(), pod.Name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+
+	if latestPod.UID != pod.UID {
+		return latestPod, true, nil
+	}
+	if latestPod.Spec.NodeName != "" {
+		return latestPod, true, nil
+	}
+	if latestPod.DeletionTimestamp != nil {
+		return latestPod, true, nil
+	}
+	if schedulerName != "" && latestPod.Annotations[podutil.SchedulerAnnotationKey] != schedulerName {
+		return latestPod, true, nil
+	}
+	return latestPod, false, nil
+}
 
 // cleanupSchedulingAnnotations removes all scheduling-decision annotations
 // from the given Pod copy. This is a shared helper used by both the original

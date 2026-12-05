@@ -63,6 +63,18 @@ func makeQueuedPodInfo(pod *v1.Pod) *framework.QueuedPodInfo {
 	}
 }
 
+func seedBindTestPod(t *testing.T, client *fake.Clientset, name, namespace string) {
+	t.Helper()
+	_, err := client.CoreV1().Pods(namespace).Create(context.Background(), &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			UID:       types.UID(name + "-uid"),
+		},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+}
+
 func makeTestBindRequest(podName, namespace, nodeName string) *BindRequest {
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -302,6 +314,7 @@ func TestEmbeddedBinder_BindUnit_Exhaustion_TaggedAndEnqueued(t *testing.T) {
 	_ = eb.Start(context.Background())
 	defer eb.Stop()
 
+	seedBindTestPod(t, client, "pod-1", "default")
 	client.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		if action.GetSubresource() == "binding" {
 			return true, nil, apierrors.NewConflict(
@@ -344,6 +357,7 @@ func TestEmbeddedBinder_BindUnit_ConflictRetry(t *testing.T) {
 	_ = eb.Start(context.Background())
 	defer eb.Stop()
 
+	seedBindTestPod(t, client, "pod-1", "default")
 	attempts := 0
 	client.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		if action.GetSubresource() == "binding" {

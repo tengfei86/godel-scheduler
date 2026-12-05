@@ -140,17 +140,36 @@ func (btr *BinderTasksReconciler) APICallFailedWorker() {
 		}
 
 		if cft.reason == RejectFailed {
-			if cft.qpi.Pod != nil {
-				// reject failed tasks should have been removed from cache,
-				// so don't need to delete pod markers and forget pod
-				if err := btr.cleanupPod(cft.qpi.Pod); err != nil {
-					if apierrors.IsNotFound(err) {
-						// Do not add back to task queue again.
-						return false
-					}
-					klog.InfoS("Failed to clean up pod annotations", "pod", klog.KObj(cft.qpi.Pod), "err", err)
-					btr.APICallFailedTaskQueue.AddRateLimited(cft)
+			if cft.qpi == nil || cft.qpi.Pod == nil {
+				return false
+			}
+			pod := cft.qpi.Pod
+
+			// Re-read the latest Pod before touching its annotations. The Pod may
+			// have been bound by this Scheduler (lost Bind response), bound by
+			// another Scheduler, deleted and re-created with the same name, or
+			// re-dispatched to another Scheduler. In all these cases the stale
+			// cleanup task must be dropped instead of overwriting newer state.
+			latestPod, skip, err := utils.GetLatestPodForCleanup(btr.client, pod, btr.schedulerName)
+			if err != nil {
+				klog.InfoS("Failed to get latest pod before annotation cleanup", "pod", klog.KObj(pod), "err", err)
+				btr.APICallFailedTaskQueue.AddRateLimited(cft)
+				return false
+			}
+			if skip {
+				klog.V(4).InfoS("Skip annotation cleanup: pod state changed", "pod", klog.KObj(pod))
+				return false
+			}
+
+			// reject failed tasks should have been removed from cache,
+			// so don't need to delete pod markers and forget pod
+			if err := btr.cleanupPod(latestPod); err != nil {
+				if apierrors.IsNotFound(err) {
+					// Do not add back to task queue again.
+					return false
 				}
+				klog.InfoS("Failed to clean up pod annotations", "pod", klog.KObj(latestPod), "err", err)
+				btr.APICallFailedTaskQueue.AddRateLimited(cft)
 			}
 			return false
 		}

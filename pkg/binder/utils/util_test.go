@@ -22,10 +22,159 @@ import (
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 
 	podutil "github.com/kubewharf/godel-scheduler/pkg/util/pod"
 )
+
+func TestVerifyBindOutcome(t *testing.T) {
+	targetNode := "node-1"
+
+	tests := []struct {
+		name    string
+		pod     *v1.Pod
+		want    BindOutcome
+		wantErr bool
+	}{
+		{
+			name: "bound to target",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default", UID: types.UID("uid-1")},
+				Spec:       v1.PodSpec{NodeName: targetNode},
+			},
+			want: BindOutcomeSucceeded,
+		},
+		{
+			name: "bound to other node",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default", UID: types.UID("uid-1")},
+				Spec:       v1.PodSpec{NodeName: "node-2"},
+			},
+			want: BindOutcomeTerminal,
+		},
+		{
+			name: "still unbound",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default", UID: types.UID("uid-1")},
+			},
+			want: BindOutcomeRetryable,
+		},
+		{
+			name: "uid changed",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default", UID: types.UID("uid-2")},
+			},
+			want: BindOutcomeTerminal,
+		},
+		{
+			name: "pod not found",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "missing", Namespace: "default", UID: types.UID("uid-1")},
+			},
+			want: BindOutcomeTerminal,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset()
+			if tt.name != "pod not found" {
+				obj := tt.pod.DeepCopy()
+				// Keep the server-side UID for the "uid changed" case different
+				// from the Pod object passed to VerifyBindOutcome.
+				if tt.name == "uid changed" {
+					obj.UID = types.UID("uid-1")
+				}
+				client = fake.NewSimpleClientset(obj)
+			}
+
+			got, err := VerifyBindOutcome(client, tt.pod, targetNode)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestGetLatestPodForCleanup(t *testing.T) {
+	serverPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "p",
+			Namespace: "default",
+			UID:       types.UID("uid-1"),
+			Annotations: map[string]string{
+				podutil.SchedulerAnnotationKey: "scheduler-A",
+			},
+		},
+	}
+
+	tests := []struct {
+		name          string
+		pod           *v1.Pod
+		serverPod     *v1.Pod
+		schedulerName string
+		wantSkip      bool
+	}{
+		{
+			name:          "unbound owned pod",
+			pod:           serverPod,
+			serverPod:     serverPod,
+			schedulerName: "scheduler-A",
+			wantSkip:      false,
+		},
+		{
+			name:          "already bound",
+			pod:           serverPod,
+			serverPod:     func() *v1.Pod { p := serverPod.DeepCopy(); p.Spec.NodeName = "node-1"; return p }(),
+			schedulerName: "scheduler-A",
+			wantSkip:      true,
+		},
+		{
+			name:          "uid changed",
+			pod:           serverPod,
+			serverPod:     func() *v1.Pod { p := serverPod.DeepCopy(); p.UID = types.UID("uid-2"); return p }(),
+			schedulerName: "scheduler-A",
+			wantSkip:      true,
+		},
+		{
+			name: "re-dispatched",
+			pod:  serverPod,
+			serverPod: func() *v1.Pod {
+				p := serverPod.DeepCopy()
+				p.Annotations[podutil.SchedulerAnnotationKey] = "scheduler-B"
+				return p
+			}(),
+			schedulerName: "scheduler-A",
+			wantSkip:      true,
+		},
+		{
+			name:          "pod not found",
+			pod:           serverPod,
+			serverPod:     nil,
+			schedulerName: "scheduler-A",
+			wantSkip:      true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var client *fake.Clientset
+			if tt.serverPod == nil {
+				client = fake.NewSimpleClientset()
+			} else {
+				client = fake.NewSimpleClientset(tt.serverPod)
+			}
+
+			_, skip, err := GetLatestPodForCleanup(client, tt.pod, tt.schedulerName)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.wantSkip, skip)
+		})
+	}
+}
 
 func TestCleanupPodAnnotations_ResetToDispatched(t *testing.T) {
 	pod := &v1.Pod{

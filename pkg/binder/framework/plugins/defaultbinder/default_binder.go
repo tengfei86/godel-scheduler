@@ -27,6 +27,7 @@ import (
 
 	"github.com/kubewharf/godel-scheduler/pkg/binder/framework/handle"
 	"github.com/kubewharf/godel-scheduler/pkg/binder/metrics"
+	binderutils "github.com/kubewharf/godel-scheduler/pkg/binder/utils"
 	framework "github.com/kubewharf/godel-scheduler/pkg/framework/api"
 )
 
@@ -60,6 +61,13 @@ func (b DefaultBinder) Bind(ctx context.Context, state *framework.CycleState, p 
 
 	startTime := time.Now()
 	if err := b.handle.ClientSet().CoreV1().Pods(binding.Namespace).Bind(ctx, binding, metav1.CreateOptions{}); err != nil {
+		// A conflict or a lost response is ambiguous: verify whether the Pod is
+		// already bound to the intended node before reporting a failure.
+		outcome, verifyErr := binderutils.VerifyBindOutcome(b.handle.ClientSet(), p, nodeName)
+		if verifyErr == nil && outcome == binderutils.BindOutcomeSucceeded {
+			metrics.PodOperatingLatencyObserve(framework.ExtractPodProperty(p), metrics.SuccessResult, metrics.BindPod, metrics.SinceInSeconds(startTime))
+			return nil
+		}
 		metrics.PodOperatingLatencyObserve(framework.ExtractPodProperty(p), metrics.FailureResult, metrics.BindPod, metrics.SinceInSeconds(startTime))
 		return framework.NewStatus(framework.Error, err.Error())
 	}

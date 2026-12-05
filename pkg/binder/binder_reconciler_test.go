@@ -18,6 +18,7 @@ package binder
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -307,6 +308,126 @@ func TestReconciler_WithRetry_LocalRetry(t *testing.T) {
 
 	if patchedState != "dispatched" {
 		t.Errorf("expected state 'dispatched' for local retry, got %q", patchedState)
+	}
+}
+
+func TestReconciler_SkipCleanup_WhenPodBound(t *testing.T) {
+	pod := makeReconcilerPod("pod-bound")
+	pod.Annotations["eno.io/selected-scheduler"] = "scheduler-A"
+	pod.Spec.NodeName = "node-1"
+	client := fake.NewSimpleClientset(pod)
+
+	var patchCount int32
+	client.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		atomic.AddInt32(&patchCount, 1)
+		return false, nil, nil
+	})
+
+	btr := NewBinderTaskReconcilerWithRetry(client, "scheduler-A", 5)
+	btr.Run()
+	defer btr.Close()
+
+	btr.AddFailedTask(&APICallFailedTask{
+		reason: RejectFailed,
+		qpi:    makeQueuedPodInfoForTest(pod),
+	})
+
+	if !waitForQueueDrain(btr, 5*time.Second) {
+		t.Fatal("task was not drained in time")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := atomic.LoadInt32(&patchCount); got != 0 {
+		t.Errorf("expected no patch for bound pod, got %d", got)
+	}
+}
+
+func TestReconciler_SkipCleanup_WhenPodUIDChanged(t *testing.T) {
+	oldPod := makeReconcilerPod("pod-recreated")
+	oldPod.Annotations["eno.io/selected-scheduler"] = "scheduler-A"
+
+	newPod := oldPod.DeepCopy()
+	newPod.UID = types.UID("uid-new")
+	client := fake.NewSimpleClientset(newPod)
+
+	var patchCount int32
+	client.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		atomic.AddInt32(&patchCount, 1)
+		return false, nil, nil
+	})
+
+	btr := NewBinderTaskReconcilerWithRetry(client, "scheduler-A", 5)
+	btr.Run()
+	defer btr.Close()
+
+	btr.AddFailedTask(&APICallFailedTask{
+		reason: RejectFailed,
+		qpi:    makeQueuedPodInfoForTest(oldPod),
+	})
+
+	if !waitForQueueDrain(btr, 5*time.Second) {
+		t.Fatal("task was not drained in time")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := atomic.LoadInt32(&patchCount); got != 0 {
+		t.Errorf("expected no patch for re-created pod, got %d", got)
+	}
+}
+
+func TestReconciler_SkipCleanup_WhenReDispatched(t *testing.T) {
+	pod := makeReconcilerPod("pod-redispatched")
+	pod.Annotations["eno.io/selected-scheduler"] = "scheduler-B"
+	client := fake.NewSimpleClientset(pod)
+
+	var patchCount int32
+	client.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		atomic.AddInt32(&patchCount, 1)
+		return false, nil, nil
+	})
+
+	btr := NewBinderTaskReconcilerWithRetry(client, "scheduler-A", 5)
+	btr.Run()
+	defer btr.Close()
+
+	btr.AddFailedTask(&APICallFailedTask{
+		reason: RejectFailed,
+		qpi:    makeQueuedPodInfoForTest(pod),
+	})
+
+	if !waitForQueueDrain(btr, 5*time.Second) {
+		t.Fatal("task was not drained in time")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := atomic.LoadInt32(&patchCount); got != 0 {
+		t.Errorf("expected no patch for re-dispatched pod, got %d", got)
+	}
+}
+
+func TestReconciler_CleansUpUnboundOwnedPod(t *testing.T) {
+	pod := makeReconcilerPod("pod-cleanup")
+	pod.Annotations["eno.io/selected-scheduler"] = "scheduler-A"
+	client := fake.NewSimpleClientset(pod)
+
+	var patchCount int32
+	client.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		atomic.AddInt32(&patchCount, 1)
+		return false, nil, nil
+	})
+
+	btr := NewBinderTaskReconcilerWithRetry(client, "scheduler-A", 5)
+	btr.Run()
+	defer btr.Close()
+
+	btr.AddFailedTask(&APICallFailedTask{
+		reason: RejectFailed,
+		qpi:    makeQueuedPodInfoForTest(pod),
+	})
+
+	if !waitForQueueDrain(btr, 5*time.Second) {
+		t.Fatal("task was not drained in time")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := atomic.LoadInt32(&patchCount); got < 1 {
+		t.Errorf("expected cleanup patch for unbound owned pod, got %d", got)
 	}
 }
 

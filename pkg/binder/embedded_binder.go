@@ -199,11 +199,19 @@ func (eb *EmbeddedBinder) BindUnit(ctx context.Context, req *BindRequest) (*Bind
 								"err", forgetErr)
 						}
 					}
-					if fdErr := binderutils.CleanupPodAnnotationsForceDispatch(eb.client, qpi.Pod, eb.schedulerName); fdErr != nil {
-						klog.V(3).InfoS("Failed to force-dispatch pod after Layer 0 failure",
+					latestPod, skip, getErr := binderutils.GetLatestPodForCleanup(eb.client, qpi.Pod, eb.schedulerName)
+					if getErr != nil {
+						klog.V(3).InfoS("Failed to get latest pod before force-dispatch cleanup",
 							"scheduler", eb.schedulerName,
 							"pod", klog.KObj(qpi.Pod),
-							"err", fdErr)
+							"err", getErr)
+					} else if !skip {
+						if fdErr := binderutils.CleanupPodAnnotationsForceDispatch(eb.client, latestPod, eb.schedulerName); fdErr != nil {
+							klog.V(3).InfoS("Failed to force-dispatch pod after Layer 0 failure",
+								"scheduler", eb.schedulerName,
+								"pod", klog.KObj(latestPod),
+								"err", fdErr)
+						}
 					}
 				}
 
@@ -352,6 +360,23 @@ func (eb *EmbeddedBinder) bindPodToNode(ctx context.Context, pod *v1.Pod, nodeNa
 			return nil
 		}
 		lastErr = err
+
+		// A conflict or a lost response is ambiguous: the Pod may already be
+		// bound to the target node, bound to another node, deleted, or still
+		// unbound. Verify the server-side state before deciding to retry.
+		outcome, verifyErr := binderutils.VerifyBindOutcome(eb.client, pod, nodeName)
+		if verifyErr == nil {
+			switch outcome {
+			case binderutils.BindOutcomeSucceeded:
+				return nil
+			case binderutils.BindOutcomeTerminal:
+				return fmt.Errorf("pod %s/%s is already bound or no longer valid: %w", pod.Namespace, pod.Name, err)
+			}
+		} else {
+			klog.V(4).InfoS("Failed to verify bind outcome",
+				"scheduler", eb.schedulerName, "pod", klog.KObj(pod),
+				"node", nodeName, "err", verifyErr)
+		}
 
 		if errors.IsConflict(err) || errors.IsServerTimeout(err) || errors.IsTooManyRequests(err) {
 			bindermetrics.ObserveEmbeddedBindRetry(eb.schedulerName)

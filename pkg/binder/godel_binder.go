@@ -979,12 +979,23 @@ func (binder *Binder) RejectFailedTasks(unitInfo *bindingUnitInfo) {
 		}
 		// reject pod
 		binder.Error(cr.runningUnit.queuedPodInfo, cr.err)
-		if err := binderutils.CleanupPodAnnotations(binder.handle.ClientSet(), cr.runningUnit.queuedPodInfo.Pod); err != nil {
-			klog.InfoS("Failed to clean up pod annotations", "pod", klog.KObj(cr.runningUnit.queuedPodInfo.Pod), "err", err)
+		latestPod, skip, getErr := binderutils.GetLatestPodForCleanup(
+			binder.handle.ClientSet(), cr.runningUnit.queuedPodInfo.Pod, "")
+		if getErr != nil {
+			klog.InfoS("Failed to get latest pod before annotation cleanup",
+				"pod", klog.KObj(cr.runningUnit.queuedPodInfo.Pod), "err", getErr)
 			binder.reconciler.AddFailedTask(&APICallFailedTask{
 				reason: RejectFailed,
 				qpi:    cr.runningUnit.queuedPodInfo,
 			})
+		} else if !skip {
+			if err := binderutils.CleanupPodAnnotations(binder.handle.ClientSet(), latestPod); err != nil {
+				klog.InfoS("Failed to clean up pod annotations", "pod", klog.KObj(latestPod), "err", err)
+				binder.reconciler.AddFailedTask(&APICallFailedTask{
+					reason: RejectFailed,
+					qpi:    cr.runningUnit.queuedPodInfo,
+				})
+			}
 		}
 		// TODO: emit event for each pod ? will that increase the API burden and be throttled, um-mm ?
 		binder.recorder.Eventf(cr.runningUnit.queuedPodInfo.Pod, nil, v1.EventTypeWarning, "FailedTasks", "Rejecting", helper.TruncateMessage(cr.err.Error()))
@@ -1012,12 +1023,21 @@ func (binder *Binder) RejectTimeOutUnit(unit *framework.QueuedUnitInfo) {
 	for _, qp := range unit.GetPods() {
 		err := fmt.Errorf("unit timeout")
 		binder.Error(qp, err)
-		if err := binderutils.CleanupPodAnnotations(binder.handle.ClientSet(), qp.Pod); err != nil {
-			klog.InfoS("Failed to clean up pod annotations", "pod", klog.KObj(qp.Pod), "err", err)
+		latestPod, skip, getErr := binderutils.GetLatestPodForCleanup(binder.handle.ClientSet(), qp.Pod, "")
+		if getErr != nil {
+			klog.InfoS("Failed to get latest pod before annotation cleanup", "pod", klog.KObj(qp.Pod), "err", getErr)
 			binder.reconciler.AddFailedTask(&APICallFailedTask{
 				reason: RejectFailed,
 				qpi:    qp,
 			})
+		} else if !skip {
+			if err := binderutils.CleanupPodAnnotations(binder.handle.ClientSet(), latestPod); err != nil {
+				klog.InfoS("Failed to clean up pod annotations", "pod", klog.KObj(latestPod), "err", err)
+				binder.reconciler.AddFailedTask(&APICallFailedTask{
+					reason: RejectFailed,
+					qpi:    qp,
+				})
+			}
 		}
 		binder.recorder.Eventf(qp.Pod, nil, v1.EventTypeWarning, "FailedTasks", "Rejecting", err.Error())
 	}
